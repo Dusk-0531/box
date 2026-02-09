@@ -10,6 +10,7 @@
 - [必要依赖](#-必要依赖)
 - [下载、安装与配置](#-下载安装与配置)
 - [核心脚本指令](#-核心脚本指令)
+- [网络模式详解](#-网络模式详解-network_mode)
 - [配套管理APP](#-配套管理app)
 - [致谢](#-致谢)
 
@@ -101,6 +102,107 @@
 **获取方式**:
 请访问以下 Telegram 频道获取最新版本的APP：
 ➡️ **[RE](https://t.me/zero_o0)**
+
+---
+
+## 🌐 网络模式详解 (network_mode)
+
+本模块支持五种网络模式，可在 `settings.ini` 中通过 `network_mode` 参数配置。以下是各模式的详细说明：
+
+### 1. TUN 模式 (`network_mode="tun"`)
+
+- **工作原理**：创建虚拟 TUN 网卡设备（如 `meta` 或 `tun0`），将所有流量通过该虚拟网卡转发到代理内核
+- **协议支持**：TCP + UDP 全代理
+- **实现方式**：由代理内核自身通过 `auto-route`、`auto-redirect` 等参数在用户态处理路由，几乎不创建 iptables 规则
+- **优点**：配置简单、性能好、兼容性强
+- **缺点**：需要内核支持 TUN 设备，无法进行精细的 UID/GID 分流（依赖代理内核自身规则）
+- **适用场景**：🌟 **默认推荐**，适合大多数用户
+
+### 2. TProxy 模式 (`network_mode="tproxy"`)
+
+- **工作原理**：使用 Linux 内核的 TPROXY（透明代理）功能，通过 iptables mangle 表配合策略路由实现
+- **协议支持**：TCP + UDP 全代理
+- **实现方式**：
+  ```bash
+  ip rule add fwmark "16777216/16777216" table "2024"
+  iptables -t mangle -A BOX_EXTERNAL -p tcp/udp -j TPROXY --on-port ${tproxy_port}
+  ```
+- **优点**：支持精细的 UID/GID/包名分流控制，完整支持 TCP 和 UDP
+- **缺点**：需要内核支持 TPROXY 模块，配置较复杂
+- **适用场景**：需要精细分流控制的用户
+
+### 3. Redirect 模式 (`network_mode="redirect"`)
+
+- **工作原理**：使用 iptables NAT 表 REDIRECT 目标，将 TCP 流量重定向到代理端口
+- **协议支持**：**仅 TCP**（UDP 直连不代理）
+- **实现方式**：
+  ```bash
+  iptables -t nat -A BOX_EXTERNAL -p tcp -j REDIRECT --to-ports ${redir_port}
+  ```
+- **优点**：兼容性最好，配置简单，支持精细分流
+- **缺点**：❌ **不支持 UDP**，UDP 流量直连
+- **适用场景**：仅需代理 TCP 流量的场景
+
+### 4. Mixed 模式 (`network_mode="mixed"`)
+
+- **工作原理**：混合使用 Redirect 和 TUN 两种模式
+  - **TCP**: Redirect 方式（NAT 表）
+  - **UDP**: TUN 设备处理
+- **协议支持**：TCP (redirect) + UDP (tun)
+- **优点**：结合两种模式优点，TCP 可精细分流，UDP 走 TUN 保证兼容性
+- **缺点**：需要同时支持 NAT 和 TUN
+- **适用场景**：需要 TCP 精细分流 + UDP 完整代理的用户
+
+### 5. Enhance 模式 (`network_mode="enhance"`) ⭐
+
+- **工作原理**：增强模式，混合使用 Redirect 和 TProxy 两种模式
+  - **TCP**: Redirect 方式（NAT 表）
+  - **UDP**: TProxy 方式（mangle 表）
+- **协议支持**：TCP (redirect) + UDP (tproxy)
+- **实现方式**：
+  ```bash
+  # TCP 走 redirect
+  start_redirect  # NAT 规则处理 TCP
+  # UDP 走 tproxy（脚本中 TCP 规则会被跳过）
+  start_tproxy    # mangle 规则仅处理 UDP
+  ```
+- **核心特点**：
+  1. 在 tproxy 规则创建时，TCP 相关规则会被跳过（通过 `[ ${network_mode} = "enhance" ] ||` 条件判断）
+  2. TCP 流量完全由 redirect 规则处理
+  3. UDP 流量完全由 tproxy 规则处理
+  4. **不需要 TUN 设备**，纯 iptables 实现
+- **优点**：
+  - ✅ 不需要 TUN 设备支持
+  - ✅ 完整支持 TCP + UDP 代理
+  - ✅ 支持精细的 UID/GID/包名分流控制
+  - ✅ 兼容性好，适合不支持 TUN 的设备
+- **缺点**：需要内核同时支持 NAT 和 TPROXY 模块，规则较多
+- **适用场景**：🌟 **推荐给不支持 TUN 设备但需要完整代理的用户**
+
+### 📊 模式对比表
+
+| 模式 | TCP 处理 | UDP 处理 | 需要 TUN | 需要 TPROXY | 精细分流 | 推荐场景 |
+|------|---------|---------|----------|------------|---------|---------|
+| **tun** | TUN | TUN | ✅ | ❌ | ⚠️¹ | 默认推荐 |
+| **tproxy** | TPROXY | TPROXY | ❌ | ✅ | ✅ | 精细控制 |
+| **redirect** | Redirect | 直连❌ | ❌ | ❌ | ✅ | 仅TCP代理 |
+| **mixed** | Redirect | TUN | ✅ | ❌ | ⚠️² | TCP分流+UDP兼容 |
+| **enhance** | Redirect | TPROXY | ❌ | ✅ | ✅ | 无TUN支持时 |
+
+> ¹ TUN 模式的分流控制依赖代理内核自身的规则配置，而非 iptables 的 UID/GID 规则  
+> ² Mixed 模式仅 TCP 流量支持 iptables 级别的精细分流
+
+### 📋 各内核支持情况
+
+| 内核 | tun | tproxy | redirect | mixed | enhance |
+|------|:---:|:------:|:--------:|:-----:|:-------:|
+| **mihomo** | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **sing-box** | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **hysteria** | ❌ | ✅ | ✅ | ❌ | ✅ |
+| **xray** | ❌ | ✅ | ❌ | ❌ | ❌ |
+| **v2fly** | ❌ | ✅ | ❌ | ❌ | ❌ |
+
+> **提示**：如果使用不支持的模式，脚本会自动切换回 `tproxy` 模式并记录警告日志。
 
 ---
 
